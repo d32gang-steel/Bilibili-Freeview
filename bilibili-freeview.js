@@ -2731,12 +2731,12 @@
   /* 2-2 CSS：顶栏最高层级 + 更广登录层隐藏（仍避开顶栏内部） */
   addStyle(`
     .bili-header, #bili-header-container, .bili-header__bar, #biliMainHeader, .fixed-header {
-      position: relative !important; z-index: 100001 !important;
+      z-index: 100001 !important;
       pointer-events: auto !important; visibility: visible !important; opacity: 1 !important;
     }
     .bili-header .center-search-container, .bili-header .nav-search, .bili-header .nav-search-input,
     .bili-header .search-panel, .bili-header .search-panel-popover {
-      position: relative !important; z-index: 100002 !important;
+      z-index: 100002 !important;
       pointer-events: auto !important; visibility: visible !important; opacity: 1 !important;
     }
     /* 网页全屏时播放器 z-index 为 100000，顶栏需让出层级，否则会盖住播放器（#31）；:has 单独成组，避免不支持时整组失效 */
