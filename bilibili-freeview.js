@@ -1251,6 +1251,321 @@
     }, true);
   }
 
+  // 解锁视频页右侧合集列表：隐藏“登录后可查看全部”，补全 ugc_season 剩余集数（事件驱动，零轮询）
+  let seasonListUnlockInstalled = false;
+  function installSeasonListUnlock() {
+    if (seasonListUnlockInstalled || isBilibiliLoggedIn()) return;
+    seasonListUnlockInstalled = true;
+
+    let styleInjected = false;
+    const ensureSeasonStyle = () => {
+      if (styleInjected) return;
+      styleInjected = true;
+      addStyle(`
+        .bfq-season-ep-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 6px 10px;
+          border-radius: 6px;
+          text-decoration: none;
+          color: inherit;
+          font-size: 13px;
+          line-height: 20px;
+          cursor: pointer;
+          box-sizing: border-box;
+          transition: background-color .15s ease, color .15s ease;
+        }
+        .bfq-season-ep-item:hover {
+          background: color-mix(in srgb, currentColor 8%, transparent);
+          color: #00aeec;
+        }
+        .bfq-season-ep-item.is-active {
+          color: #00aeec;
+          font-weight: 500;
+        }
+        .bfq-season-ep-title {
+          flex: 1;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .bfq-season-ep-dur {
+          flex-shrink: 0;
+          font-size: 12px;
+          opacity: .65;
+          font-variant-numeric: tabular-nums;
+        }
+      `);
+    };
+
+    const formatDuration = (sec) => {
+      const total = Math.max(0, Math.floor(Number(sec) || 0));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const mm = String(m).padStart(2, '0');
+      const ss = String(s).padStart(2, '0');
+      return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+    };
+
+    const normalizeEpTitle = (text) => String(text || '')
+      .replace(/\s+\d{1,2}:\d{2}(?::\d{2})?\s*$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const extractElBvid = (el) => {
+      const key = el.dataset?.key || el.querySelector?.('[data-key]')?.dataset?.key || '';
+      const keyMatch = key.match(/BV[\w]+/i);
+      if (keyMatch) return keyMatch[0].toUpperCase();
+      const href = el.getAttribute?.('href') || el.querySelector?.('a[href*="/video/"]')?.getAttribute('href') || '';
+      const hrefMatch = href.match(/BV[\w]+/i);
+      return hrefMatch ? hrefMatch[0].toUpperCase() : '';
+    };
+
+    const extractElTitle = (el) => {
+      const titleNode = el.querySelector?.('.title-txt, .title, .video-episode-card__info-title');
+      return normalizeEpTitle(titleNode ? titleNode.textContent : el.textContent);
+    };
+
+    const findLoginTipInPod = (podRoot) => {
+      const walker = document.createTreeWalker(podRoot, NodeFilter.SHOW_ELEMENT);
+      let candidate = null;
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.dataset?.bfqSeasonEp) continue;
+        const text = (node.textContent || '').trim();
+        if (!text || text.length > 30 || !text.includes('登录后可查看全部')) continue;
+        candidate = node;
+      }
+      return candidate;
+    };
+
+    const getCurrentUgcSeason = async () => {
+      const urlBvid = getUrlBvid();
+      const state = unsafeWindow.__INITIAL_STATE__;
+      const stateBvid = String(state?.bvid || state?.videoData?.bvid || '');
+      if (urlBvid && stateBvid && stateBvid.toUpperCase() === urlBvid.toUpperCase()) {
+        return state?.videoData?.ugc_season || null;
+      }
+      if (urlBvid) {
+        const data = await fetchVideoViewData(urlBvid);
+        return data?.ugc_season || null;
+      }
+      return state?.videoData?.ugc_season || null;
+    };
+
+    let observer = null;
+    let observedTarget = null;
+    let debounceTimer = null;
+    let expanding = false;
+    let seasonGeneration = 0;
+
+    const disconnectObserver = () => {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+        observedTarget = null;
+      }
+    };
+
+    const watchNode = (target) => {
+      if (!target || (observer && observedTarget === target)) return;
+      disconnectObserver();
+      observedTarget = target;
+      observer = new MutationObserver(() => {
+        if (debounceTimer) return;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          expandSeasonList();
+        }, 80);
+      });
+      observer.observe(target, { childList: true, subtree: true });
+    };
+
+    const expandSeasonList = async () => {
+      if (expanding || isBilibiliLoggedIn() || !PAGE_RE.video.test(location.href)) return;
+      const podRoot = document.querySelector('.video-pod, .base-video-sections-v1, .video-sections-v1');
+      if (!podRoot) return;
+
+      // 一旦合集容器出现，立即把观察范围从 document.body 缩小到合集容器本身
+      watchNode(podRoot);
+
+      const loginTip = findLoginTipInPod(podRoot);
+      if (!loginTip) return;
+
+      expanding = true;
+      const gen = seasonGeneration;
+      try {
+        const season = await getCurrentUgcSeason();
+        if (gen !== seasonGeneration || !podRoot.isConnected) return;
+
+        const sections = Array.isArray(season?.sections) ? season.sections : [];
+        if (!sections.length) return;
+
+        const listEl = podRoot.querySelector('.video-pod__list, .video-sections-content-list, .pod-list')
+          || loginTip.parentElement;
+        if (!listEl) return;
+
+        const existingItems = [...listEl.children].filter((el) =>
+          el !== loginTip
+          && !el.dataset?.bfqSeasonEp
+          && !(el.textContent || '').includes('登录后可查看全部')
+        );
+        const existingBvids = new Set();
+        const existingTitles = new Set();
+        existingItems.forEach((el) => {
+          const bv = extractElBvid(el);
+          if (bv) existingBvids.add(bv);
+          const t = extractElTitle(el);
+          if (t) existingTitles.add(t);
+        });
+
+        const currentBvid = getUrlBvid().toUpperCase();
+        // 多分节合集时，优先匹配已渲染条目命中最多的分节
+        let targetSection = sections[0];
+        if (sections.length > 1) {
+          let bestScore = -1;
+          for (const sec of sections) {
+            const eps = Array.isArray(sec?.episodes) ? sec.episodes : [];
+            let score = 0;
+            for (const ep of eps) {
+              const bv = String(ep?.bvid || '').toUpperCase();
+              const title = normalizeEpTitle(ep?.title || ep?.arc?.title);
+              if (bv && existingBvids.has(bv)) score += 3;
+              else if (title && existingTitles.has(title)) score += 1;
+              if (bv && bv === currentBvid) score += 0.5;
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              targetSection = sec;
+            }
+          }
+        }
+
+        const episodes = Array.isArray(targetSection?.episodes) ? targetSection.episodes : [];
+        if (!episodes.length) return;
+
+        // 幂等保护：同一分节已展开且提示已隐藏时直接跳过，避免 DOM 插入自触发死循环
+        const expandSig = `${gen}:${targetSection?.id ?? 0}:${episodes.length}`;
+        if (listEl.dataset.bfqSeasonExpanded === expandSig && loginTip.style.display === 'none') {
+          if (sections.length <= 1) disconnectObserver();
+          return;
+        }
+
+        // 找到第一个已渲染条目对应的 episode 索引，保证前后补全顺序严格正确
+        const isEpRendered = (ep) => {
+          const bv = String(ep?.bvid || '').toUpperCase();
+          if (bv && existingBvids.has(bv)) return true;
+          const title = normalizeEpTitle(ep?.title || ep?.arc?.title);
+          return existingBvids.size === 0 && !!title && existingTitles.has(title);
+        };
+
+        let firstMatchedIdx = -1;
+        for (let i = 0; i < episodes.length; i++) {
+          if (isEpRendered(episodes[i])) {
+            firstMatchedIdx = i;
+            break;
+          }
+        }
+
+        // DOM 修改期间暂停观察，避免自身插入触发重复回调
+        disconnectObserver();
+
+        // 先移除之前由本脚本插入的节点，避免重复
+        listEl.querySelectorAll('[data-bfq-season-ep="1"]').forEach((el) => el.remove());
+
+        ensureSeasonStyle();
+        const firstExistingEl = existingItems[0] || null;
+        const insertTailBefore = loginTip.parentElement === listEl ? loginTip : null;
+
+        const beforeFrag = document.createDocumentFragment();
+        const afterFrag = document.createDocumentFragment();
+        let added = 0;
+
+        episodes.forEach((ep, idx) => {
+          if (isEpRendered(ep)) return;
+          const bvid = ep?.bvid || '';
+          const href = bvid ? `https://www.bilibili.com/video/${bvid}` : (ep?.aid ? `https://www.bilibili.com/video/av${ep.aid}` : '');
+          if (!href) return;
+
+          const title = ep?.title || ep?.arc?.title || bvid;
+          const dur = formatDuration(ep?.arc?.duration || ep?.page?.duration || 0);
+          const item = document.createElement('a');
+          item.className = 'bfq-season-ep-item' + (bvid && bvid.toUpperCase() === currentBvid ? ' is-active' : '');
+          item.href = href;
+          item.dataset.bfqSeasonEp = '1';
+          if (bvid) item.dataset.bvid = bvid;
+          item.title = title;
+
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'bfq-season-ep-title';
+          titleSpan.textContent = title;
+          const durSpan = document.createElement('span');
+          durSpan.className = 'bfq-season-ep-dur';
+          durSpan.textContent = dur;
+          item.append(titleSpan, durSpan);
+
+          if (firstExistingEl && firstMatchedIdx > 0 && idx < firstMatchedIdx) {
+            beforeFrag.appendChild(item);
+          } else {
+            afterFrag.appendChild(item);
+          }
+          added++;
+        });
+
+        if (beforeFrag.childNodes.length && firstExistingEl) {
+          listEl.insertBefore(beforeFrag, firstExistingEl);
+        }
+        if (afterFrag.childNodes.length) {
+          if (insertTailBefore) listEl.insertBefore(afterFrag, insertTailBefore);
+          else listEl.appendChild(afterFrag);
+        }
+
+        // 隐藏而非 remove，避免干扰 Vue 虚拟 DOM 卸载
+        loginTip.style.setProperty('display', 'none', 'important');
+        listEl.dataset.bfqSeasonExpanded = expandSig;
+        if (added > 0) {
+          console.log(`[Bilibili脚本] 已展开合集列表，补全 ${added} 条（共 ${episodes.length} 条）`);
+        }
+
+        // 单分节合集补全完成后保持断开，零常驻开销；多分节恢复局部监听以支持切换分节
+        if (sections.length > 1) {
+          watchNode(podRoot);
+        }
+      } finally {
+        expanding = false;
+      }
+    };
+
+    const startWatch = () => {
+      if (!PAGE_RE.video.test(location.href) || isBilibiliLoggedIn()) return;
+      const podRoot = document.querySelector('.video-pod, .base-video-sections-v1, .video-sections-v1');
+      if (podRoot) {
+        expandSeasonList();
+      } else if (document.body) {
+        watchNode(document.body);
+      }
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startWatch, { once: true });
+    } else {
+      startWatch();
+    }
+
+    onSpaNavigation(() => {
+      seasonGeneration++;
+      disconnectObserver();
+      document.querySelectorAll('[data-bfq-season-ep="1"]').forEach((el) => el.remove());
+      if (PAGE_RE.video.test(location.href)) {
+        setTimeout(startWatch, 120);
+      }
+    });
+  }
+
   function setupDynamicCommentBtnModifier() {
     if (!PAGE_RE.live.test(location.href) && !PAGE_RE.space.test(location.href)) return;
 
@@ -2856,6 +3171,7 @@
   installAlwaysQualityGuard();
   setupDynamicCommentBtnModifier();
   installSpaceVideoClickFix();
+  installSeasonListUnlock();
 
   /* ========== 初始化评论模块 ========== */
   if (document.readyState === 'loading') {
