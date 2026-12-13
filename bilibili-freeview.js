@@ -129,6 +129,57 @@
       || PAGE_RE.list.test(location.href);
   }
 
+  // 事件驱动的 SPA 路由监听（零轮询）：合并 history / popstate / hashchange / Navigation API
+  const _spaNavListeners = new Set();
+  let _spaNavInstalled = false;
+  let _spaNavLastHref = location.href;
+  let _spaNavQueued = false;
+  function onSpaNavigation(listener) {
+    if (typeof listener !== 'function') return () => {};
+    _spaNavListeners.add(listener);
+    if (!_spaNavInstalled) {
+      _spaNavInstalled = true;
+      const notify = (reason) => {
+        if (_spaNavQueued) return;
+        _spaNavQueued = true;
+        setTimeout(() => {
+          _spaNavQueued = false;
+          const nextHref = location.href;
+          if (nextHref === _spaNavLastHref) return;
+          const prevHref = _spaNavLastHref;
+          _spaNavLastHref = nextHref;
+          _spaNavListeners.forEach((fn) => {
+            try { fn({ href: nextHref, prevHref, reason }); } catch (e) {}
+          });
+        }, 0);
+      };
+
+      const patchHistory = (hist) => {
+        if (!hist) return;
+        ['pushState', 'replaceState'].forEach((method) => {
+          const origin = hist[method];
+          if (typeof origin !== 'function' || origin.__bfqNavPatched) return;
+          const wrapped = function (...args) {
+            const ret = origin.apply(this, args);
+            notify(method);
+            return ret;
+          };
+          wrapped.__bfqNavPatched = true;
+          try { hist[method] = wrapped; } catch (e) {}
+        });
+      };
+
+      try {
+        patchHistory(unsafeWindow.history);
+        if (history && history !== unsafeWindow.history) patchHistory(history);
+        unsafeWindow.addEventListener('popstate', () => notify('popstate'));
+        unsafeWindow.addEventListener('hashchange', () => notify('hashchange'));
+        unsafeWindow.navigation?.addEventListener?.('navigatesuccess', () => notify('navigatesuccess'));
+      } catch (e) {}
+    }
+    return () => _spaNavListeners.delete(listener);
+  }
+
   /* ========== 工具函数 ========== */
   function waitForElement(selector, timeout = 10000) {
     return new Promise((resolve, reject) => {
@@ -1077,13 +1128,56 @@
     throw lastError || new Error('无法读取动态评论目标');
   }
 
-  function getVideoCommentTarget() {
-    const state = unsafeWindow.__INITIAL_STATE__;
-    let oid = String(state?.aid || state?.videoData?.aid || '');
-    if (!oid || oid === 'undefined') {
-      const bvMatch = location.pathname.match(/BV[\w]+/i);
-      if (bvMatch) oid = b2a(bvMatch[0]);
+  const videoViewCache = new Map();
+
+  async function fetchVideoViewData(bvid) {
+    if (!bvid) return null;
+    const key = bvid.toUpperCase();
+    if (videoViewCache.has(key)) return videoViewCache.get(key);
+    try {
+      const res = await nativePageFetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
+        credentials: 'include'
+      });
+      const json = await res.json();
+      const data = json?.code === 0 ? (json.data || null) : null;
+      if (data) videoViewCache.set(key, data);
+      return data;
+    } catch (e) {
+      return null;
     }
+  }
+
+  async function fetchVideoCreatorMid(bvid) {
+    const data = await fetchVideoViewData(bvid);
+    return Number(data?.owner?.mid || 0);
+  }
+
+  async function getVideoCommentTarget() {
+    const state = unsafeWindow.__INITIAL_STATE__;
+    const urlBvid = getUrlBvid();
+    const urlAid = location.pathname.match(/\/av(\d+)/i)?.[1] || '';
+    const stateBvid = String(state?.bvid || state?.videoData?.bvid || '');
+    const stateAid = String(state?.aid || state?.videoData?.aid || '');
+
+    if (urlBvid) {
+      const stateMatches = !!stateBvid && stateBvid.toUpperCase() === urlBvid.toUpperCase();
+      const oid = (stateMatches && stateAid && stateAid !== 'undefined') ? stateAid : b2a(urlBvid);
+      const creator = stateMatches
+        ? (state?.upData?.mid || state?.videoData?.owner?.mid || 0)
+        : await fetchVideoCreatorMid(urlBvid);
+      return oid ? { oid, type: 1, creator } : null;
+    }
+
+    if (urlAid) {
+      const stateMatches = stateAid === urlAid;
+      return {
+        oid: urlAid,
+        type: 1,
+        creator: stateMatches ? (state?.upData?.mid || state?.videoData?.owner?.mid || 0) : 0
+      };
+    }
+
+    const oid = stateAid && stateAid !== 'undefined' ? stateAid : '';
     return oid ? {
       oid,
       type: 1,
@@ -1107,7 +1201,7 @@
 
   async function resolveCommentTarget() {
     try {
-      if (isVideoCommentPage()) return getVideoCommentTarget();
+      if (isVideoCommentPage()) return await getVideoCommentTarget();
       if (PAGE_RE.article.test(location.href)) return getArticleCommentTarget();
       if (PAGE_RE.dynamic.test(location.href) || PAGE_RE.opus.test(location.href)) {
         return await getDynamicCommentTarget(getDynamicIdFromLocation());
@@ -1116,6 +1210,45 @@
       console.error('[评论模块] 获取评论目标失败:', e);
     }
     return null;
+  }
+
+  // 未登录在 UP 主空间左键点击视频会被 B 站前端拦截并弹登录框；捕获阶段直接放行原生导航
+  let spaceVideoClickFixInstalled = false;
+  function installSpaceVideoClickFix() {
+    if (spaceVideoClickFixInstalled || !PAGE_RE.space.test(location.href) || isBilibiliLoggedIn()) return;
+    spaceVideoClickFixInstalled = true;
+
+    const PLAYABLE_PATH_RE = /^\/(?:zh-Hans\/)?(?:video\/|bangumi\/play\/|list\/)/;
+    document.addEventListener('click', (event) => {
+      if (isBilibiliLoggedIn()) return;
+      if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+
+      const link = target.closest('a[href]');
+      if (!link) return;
+      // 跳过卡片内嵌功能按钮（如“稍后再看”等）
+      const innerBtn = target.closest('button, [role="button"], .watch-later, [class*="watch-later"], [class*="later"]');
+      if (innerBtn && innerBtn !== link && link.contains(innerBtn)) return;
+
+      let url;
+      try {
+        url = new URL(link.getAttribute('href') || link.href, location.href);
+      } catch (e) {
+        return;
+      }
+      if (!/^(?:www\.)?bilibili\.com$/.test(url.hostname)) return;
+      if (!PLAYABLE_PATH_RE.test(url.pathname)) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (link.target === '_blank') {
+        const opened = unsafeWindow.open(url.href, '_blank', 'noopener,noreferrer');
+        if (!opened) location.href = url.href;
+      } else {
+        location.href = url.href;
+      }
+    }, true);
   }
 
   function setupDynamicCommentBtnModifier() {
@@ -2651,13 +2784,18 @@
     bindSortAndPager(customEl);
     await loadCommentPage('', false);
 
-    // SPA 切视频：只重填列表，不重跑全站 DOM hide
+    // SPA 切视频：通过路由事件驱动刷新，无需轮询
     let lastCommentKey = `${commentType}:${commentOid}`;
     let commentSwitchChecking = false;
-    setInterval(async () => {
-      if (commentSwitchChecking) return;
+    let commentSwitchPending = false;
+    const handleCommentRouteChange = async () => {
+      if (commentSwitchChecking) {
+        commentSwitchPending = true;
+        return;
+      }
       commentSwitchChecking = true;
       try {
+        if (!isCommentDetailPage()) return;
         const nextTarget = await resolveCommentTarget();
         if (!nextTarget?.oid) return;
         const nextKey = `${nextTarget.type}:${nextTarget.oid}`;
@@ -2701,8 +2839,13 @@
         loadCommentPage('', false);
       } finally {
         commentSwitchChecking = false;
+        if (commentSwitchPending) {
+          commentSwitchPending = false;
+          handleCommentRouteChange();
+        }
       }
-    }, 1500);
+    };
+    onSpaNavigation(handleCommentRouteChange);
   }
 
   /* ========== 1. 主模块安装 ========== */
@@ -2712,6 +2855,7 @@
   installPlayurlUnlock();
   installAlwaysQualityGuard();
   setupDynamicCommentBtnModifier();
+  installSpaceVideoClickFix();
 
   /* ========== 初始化评论模块 ========== */
   if (document.readyState === 'loading') {
