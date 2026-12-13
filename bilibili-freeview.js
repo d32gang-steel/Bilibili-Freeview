@@ -375,21 +375,26 @@
       const player = unsafeWindow.player;
       if (!player) return false;
 
+      const supported = getSupportedQualityValues(player);
+      let qn = target;
+      if (Array.isArray(supported) && supported.length) {
+        if (supported.includes(target)) qn = target;
+        else {
+          const lower = supported.filter(q => q <= target);
+          qn = lower.length ? Math.max(...lower) : Math.max(...supported);
+        }
+      }
+
+      // 当前画质已达标时不再重复切档，避免点击播放后触发播放器内部重载/暂停
+      const cur = getCurrentPlayerQuality(player);
+      if (cur != null && cur >= qn) return true;
+
       // 部分版本优先 setQuality
       if (typeof player.setQuality === 'function') {
-        Promise.resolve(player.setQuality(target)).catch(() => {});
+        Promise.resolve(player.setQuality(qn)).catch(() => {});
       }
 
       if (typeof player.requestQuality === 'function') {
-        const supported = getSupportedQualityValues(player);
-        let qn = target;
-        if (Array.isArray(supported) && supported.length) {
-          if (supported.includes(target)) qn = target;
-          else {
-            const lower = supported.filter(q => q <= target);
-            qn = lower.length ? Math.max(...lower) : Math.max(...supported);
-          }
-        }
         Promise.resolve(player.requestQuality(qn)).catch(() => {});
       } else if (typeof player.setQuality !== 'function') {
         return false;
@@ -397,8 +402,7 @@
 
       // 写入高清流后，部分场景需 reload 媒体源才能真正切档
       try {
-        const cur = player.getCurrentQuality?.();
-        if (cur != null && cur < target && typeof player.reload === 'function') {
+        if (cur != null && cur < qn && typeof player.reload === 'function') {
           // 仅在持续低档时 reload，避免频繁打断
           if (!player.__bfqReloadAt || Date.now() - player.__bfqReloadAt > 4000) {
             player.__bfqReloadAt = Date.now();
@@ -606,7 +610,7 @@
       // 若仍低档，延迟再推一轮（给 SPA 播放器换源时间）
       setTimeout(() => {
         try {
-          const cur = player.getCurrentQuality?.();
+          const cur = getCurrentPlayerQuality(player);
           if (cur != null && cur < target) {
             if (typeof player.requestQuality === 'function') {
               Promise.resolve(player.requestQuality(target)).catch(() => {});
@@ -801,10 +805,12 @@
         if (!media || media.dataset.bfqQualityHook) return;
         media.dataset.bfqQualityHook = '1';
         const reforce = () => {
+          const target = getEffectiveTargetQn();
+          const cur = getCurrentPlayerQuality(unsafeWindow.player);
+          if (cur != null && cur >= target) return;
           scheduleForceQuality(6, 400);
           if (options.enableProtocolUnlock) {
-            const cur = unsafeWindow.player?.getCurrentQuality?.();
-            if (cur != null && cur < getEffectiveTargetQn() && Date.now() - lastRefetchAt > 3000) {
+            if (cur != null && cur < target && Date.now() - lastRefetchAt > 3000) {
               lastRefetchAt = Date.now();
               proactiveRefetchPlayurl('media-event');
             }
@@ -3037,6 +3043,8 @@
           hasMediaEnded = false;
           hasPlaybackStarted = true;
           isUserPaused = false;
+          // 消费掉用于恢复播放的点击信任窗口，避免紧随其后的内部暂停被误判为用户主动暂停
+          lastTrustedActionTime = 0;
           restoreUnmute(media, 'play-event');
         }, true);
 
