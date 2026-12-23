@@ -1318,6 +1318,7 @@
       return normalizeEpTitle(titleNode ? titleNode.textContent : el.textContent);
     };
 
+    const LOGIN_TIP_RE = /登录后可?查看全部/;
     const findLoginTipInPod = (podRoot) => {
       const walker = document.createTreeWalker(podRoot, NodeFilter.SHOW_ELEMENT);
       let candidate = null;
@@ -1325,7 +1326,7 @@
       while ((node = walker.nextNode())) {
         if (node.dataset?.bfqSeasonEp) continue;
         const text = (node.textContent || '').trim();
-        if (!text || text.length > 30 || !text.includes('登录后可查看全部')) continue;
+        if (!text || text.length > 30 || !LOGIN_TIP_RE.test(text)) continue;
         candidate = node;
       }
       return candidate;
@@ -1374,7 +1375,7 @@
     };
 
     const expandSeasonList = async () => {
-      if (expanding || isBilibiliLoggedIn() || !PAGE_RE.video.test(location.href)) return;
+      if (expanding || isBilibiliLoggedIn() || !isPlaybackPage()) return;
       const podRoot = document.querySelector('.video-pod, .base-video-sections-v1, .video-sections-v1');
       if (!podRoot) return;
 
@@ -1400,7 +1401,7 @@
         const existingItems = [...listEl.children].filter((el) =>
           el !== loginTip
           && !el.dataset?.bfqSeasonEp
-          && !(el.textContent || '').includes('登录后可查看全部')
+          && !LOGIN_TIP_RE.test(el.textContent || '')
         );
         const existingBvids = new Set();
         const existingTitles = new Set();
@@ -1436,10 +1437,13 @@
         const episodes = Array.isArray(targetSection?.episodes) ? targetSection.episodes : [];
         if (!episodes.length) return;
 
-        // 幂等保护：同一分节已展开且提示已隐藏时直接跳过，避免 DOM 插入自触发死循环
+        // 幂等保护：同一分节已展开、补全节点仍在 DOM 且提示已隐藏时直接跳过，避免自触发死循环
         const expandSig = `${gen}:${targetSection?.id ?? 0}:${episodes.length}`;
-        if (listEl.dataset.bfqSeasonExpanded === expandSig && loginTip.style.display === 'none') {
-          if (sections.length <= 1) disconnectObserver();
+        const hasInjectedItems = !!listEl.querySelector('[data-bfq-season-ep="1"]');
+        const needsInject = episodes.length > existingItems.length;
+        if (listEl.dataset.bfqSeasonExpanded === expandSig
+          && loginTip.style.display === 'none'
+          && (!needsInject || hasInjectedItems)) {
           return;
         }
 
@@ -1519,8 +1523,8 @@
           console.log(`[Bilibili脚本] 已展开合集列表，补全 ${added} 条（共 ${episodes.length} 条）`);
         }
 
-        // 单分节合集补全完成后保持断开，零常驻开销；多分节恢复局部监听以支持切换分节
-        if (sections.length > 1) {
+        // 保留对合集容器本身的局部观察（极低开销），防止 Vue 水合重绘、折叠展开或切集时重新刷出提示
+        if (podRoot.isConnected) {
           watchNode(podRoot);
         }
       } finally {
@@ -1529,9 +1533,10 @@
     };
 
     const startWatch = () => {
-      if (!PAGE_RE.video.test(location.href) || isBilibiliLoggedIn()) return;
+      if (!isPlaybackPage() || isBilibiliLoggedIn()) return;
       const podRoot = document.querySelector('.video-pod, .base-video-sections-v1, .video-sections-v1');
       if (podRoot) {
+        watchNode(podRoot);
         expandSeasonList();
       } else if (document.body) {
         watchNode(document.body);
@@ -1548,7 +1553,8 @@
       seasonGeneration++;
       disconnectObserver();
       document.querySelectorAll('[data-bfq-season-ep="1"]').forEach((el) => el.remove());
-      if (PAGE_RE.video.test(location.href)) {
+      document.querySelectorAll('[data-bfq-season-expanded]').forEach((el) => delete el.dataset.bfqSeasonExpanded);
+      if (isPlaybackPage()) {
         setTimeout(startWatch, 120);
       }
     });
