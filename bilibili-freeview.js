@@ -5,34 +5,9 @@
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
-// @match        https://www.bilibili.com/
-// @match        https://www.bilibili.com/zh-Hans
-// @match        https://www.bilibili.com/zh-Hans/
-// @match        https://bilibili.com/
-// @match        https://bilibili.com/zh-Hans
-// @match        https://bilibili.com/zh-Hans/
-// @match        https://www.bilibili.com/video/*
-// @match        https://www.bilibili.com/zh-Hans/video/*
-// @match        https://bilibili.com/video/*
-// @match        https://bilibili.com/zh-Hans/video/*
-// @match        https://www.bilibili.com/bangumi/play/*
-// @match        https://www.bilibili.com/zh-Hans/bangumi/play/*
-// @match        https://bilibili.com/bangumi/play/*
-// @match        https://bilibili.com/zh-Hans/bangumi/play/*
-// @match        https://www.bilibili.com/list/*
-// @match        https://www.bilibili.com/zh-Hans/list/*
-// @match        https://bilibili.com/list/*
-// @match        https://bilibili.com/zh-Hans/list/*
-// @match        https://www.bilibili.com/festival*
-// @match        https://www.bilibili.com/zh-Hans/festival*
-// @match        https://bilibili.com/festival*
-// @match        https://bilibili.com/zh-Hans/festival*
-// @match        https://www.bilibili.com/opus/*
-// @match        https://www.bilibili.com/zh-Hans/opus/*
-// @match        https://www.bilibili.com/read/cv*
-// @match        https://www.bilibili.com/zh-Hans/read/cv*
-// @match        https://bilibili.com/read/cv*
-// @match        https://bilibili.com/zh-Hans/read/cv*
+// @match        https://www.bilibili.com/*
+// @match        https://bilibili.com/*
+// @match        https://search.bilibili.com/*
 // @match        https://t.bilibili.com/*
 // @match        https://space.bilibili.com/*
 // @match        https://live.bilibili.com/*
@@ -235,7 +210,7 @@
     return document.cookie.includes('DedeUserID__ckMd5=') && /\S/.test(document.cookie.match(/DedeUserID__ckMd5=([^;]+)/)?.[1] || '');
   }
 
-  // 注入伪造 DedeUserID 让服务端按登录态响应。ckMd5 带签名不可伪造，故 isBilibiliLoggedIn 校验它。
+  // 注入伪造 DedeUserID 仅用于播放页 playurl 解锁。ckMd5 带签名不可伪造，故 isBilibiliLoggedIn 校验它。
   let _fakeDedeUserId = '';
   function ensureFakeLoginCookie() {
     if (document.cookie.match(/DedeUserID__ckMd5=([^;]+)/)?.[1]) return;
@@ -246,17 +221,30 @@
     }
   }
 
-  // 拦 top/feed/rcmd 前清 buvid3，避免 B 站按游客跟踪触发登录弹窗（DD1969 思路）
+  // 在非播放页（如搜索页、首页、空间页）清理播放页残留的伪造 DedeUserID，避免触发搜索/首页 -101/-352 风控与登录弹窗
+  function clearFakeLoginCookie() {
+    if (isBilibiliLoggedIn()) return;
+    if (/(?:^|;\s*)DedeUserID=/.test(document.cookie)) {
+      document.cookie = 'DedeUserID=; expires=Thu, 01 Jan 1970 00:00:01 GMT; path=/; domain=.bilibili.com';
+      document.cookie = 'DedeUserID=; expires=Thu, 01 Jan 1970 00:00:01 GMT; path=/';
+    }
+  }
+
+  // 首页推荐流匿名化（不再删 buvid3，避免导致 search.bilibili.com 与首页风控拦截）
   let rcmdGuardInstalled = false;
   function installRcmdLoginGuard() {
     if (rcmdGuardInstalled || isBilibiliLoggedIn()) return;
     rcmdGuardInstalled = true;
+    if (!isPlaybackPage()) clearFakeLoginCookie();
     const originFetch = unsafeWindow.fetch?.bind(unsafeWindow);
     if (!originFetch) return;
     unsafeWindow.fetch = function(input, init) {
       const rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
-      if (rawUrl && rawUrl.includes('top/feed/rcmd')) {
-        document.cookie = 'buvid3=;expires=Thu, 01 Jan 1970 00:00:01 GMT;domain=.bilibili.com;path=/';
+      if (rawUrl && (rawUrl.includes('top/feed/rcmd') || rawUrl.includes('index/top/rcmd'))) {
+        if (typeof Request !== 'undefined' && input instanceof Request) {
+          return originFetch(new Request(input, { credentials: 'omit' }), init);
+        }
+        return originFetch(input, { ...(init || {}), credentials: 'omit' });
       }
       return originFetch(input, init);
     };
